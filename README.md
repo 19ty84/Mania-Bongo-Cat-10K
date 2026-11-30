@@ -5,12 +5,13 @@
 
 ![screenshot](docs/screenshot.png)
 
-## 使用
+## 下载及使用
 
-1. 双击 `Mania-Bongo-Cat-10K.exe`。
-2. 在小猫窗口里按 `a s d f j k l ; 空格`，小猫会同步抬手。
-3. 拖窗口边缘可以缩放（保持 16:9），拖标题栏可以移动。
-4. 右键菜单：
+1. 从 [releases](https://github.com/19ty84/Mania-Bongo-Cat-10K/releases) 下载 Mania-Bongo-Cat-10K.zip 并解压。
+2. 双击 `Mania-Bongo-Cat-10K.exe`。
+3. 在小猫窗口里按 `a s d f j k l ; 空格`，小猫会同步抬手。
+4. 拖窗口边缘可以缩放（保持 16:9），拖标题栏可以移动。
+5. 右键菜单：
    - **置顶** —— 切换是否总在最前面（默认开启）
    - **重新加载键位** —— 改完 `config.txt` 后点这个，不用重启
    - **退出** —— 也可以直接点窗口的关闭按钮
@@ -81,9 +82,9 @@ g++ -std=c++17 -O2 -Wall -Wextra -municode -mwindows src\main.cpp ^
 
 ## 致谢
 
+参考了 [Mania-Cat](https://github.com/malad1211/Mania-Cat) 的形态，
+但该仓库没有开源协议，所以本项目没有使用它的任何代码或素材。代码从零编写。
+
 感谢 [DeepSeek](https://deepseek.com/) 帮我实现了这玩意。
 
 感谢[我自己](https://github.com/19ty84)绘制了图片。如果没有我自己，这个项目不可能实现（？）
-
-参考了 [Mania-Cat](https://github.com/malad1211/Mania-Cat) 的形态，
-但该仓库没有开源协议，所以本项目没有使用它的任何代码或素材。代码从零编写。
