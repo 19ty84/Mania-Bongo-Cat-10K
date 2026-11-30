@@ -17,6 +17,7 @@
 #include <gdiplus.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -27,7 +28,6 @@
 using namespace Gdiplus;
 
 namespace {
-
 const wchar_t* const kAppTitle = L"Mania Bongo Cat 10K";
 const wchar_t* const kWindowClass = L"ManiaBongoCat10KWindow";
 
@@ -54,12 +54,16 @@ const wchar_t* const kDefaultKeyNames[kSlotCount] = {
 enum MenuId { kMenuTopmost = 101, kMenuReload, kMenuExit };
 
 const UINT kMsgStateChanged = WM_APP + 1;
+const UINT kMsgRecompute = WM_APP + 2;
 
 // ---------- globals ----------
 
 HINSTANCE g_instance = nullptr;
 HWND g_hwnd = nullptr;
 HHOOK g_hook = nullptr;
+HANDLE g_hookThread = nullptr;
+DWORD g_hookThreadId = 0;
+HANDLE g_hookReady = nullptr;
 
 bool g_chineseUI = false;
 bool g_topmost = true;
@@ -79,13 +83,36 @@ COLORREF g_background = RGB(32, 32, 32);
 int g_resizeBaseWidth = 0;
 int g_resizeBaseHeight = 0;
 
+// g_keyDown and g_hookBits are owned by the keyboard hook thread; the UI thread
+// only reads the atomic snapshot. g_slotVk is atomic so both threads can read it.
 bool g_keyDown[256] = {};
-int g_slotVk[kSlotCount] = {};
-int g_groupState[kGroupCount] = {-1, -1, -1, -1, -1, -1};
+unsigned g_hookBits = 0;
+std::atomic<unsigned> g_stateSnapshot{0};
+std::atomic<int> g_slotVk[kSlotCount] = {};
+int g_groupState[kGroupCount] = {0, 0, 0, 0, 0, 0};
 
 Image* g_baseImage = nullptr;
 Image* g_groupImage[kGroupCount][4] = {};
-Bitmap* g_composite = nullptr;
+
+// The composite lives in a top-down 32bpp DIB so the window can show it with one
+// BitBlt (no GDI+ scaling) and the same memory can still be scaled when needed.
+HDC g_canvasDC = nullptr;
+HBITMAP g_canvasBitmap = nullptr;
+void* g_canvasBits = nullptr;
+bool g_compositeDirty = true;
+
+// Pre-rendered base and the opaque pixel bounds of every overlay, so a frame
+// restores the background with one blit and only touches the paws that exist.
+HDC g_baseDC = nullptr;
+HBITMAP g_baseBitmap = nullptr;
+
+struct ImageBounds {
+    int left = 0;
+    int top = 0;
+    int right = 0;   // exclusive
+    int bottom = 0;  // exclusive
+};
+ImageBounds g_imageBounds[kGroupCount][4] = {};
 
 // ---------- small helpers ----------
 
@@ -295,39 +322,136 @@ bool LoadAssets(std::wstring& error) {
     return false;
 }
 
+// Finds the bounding box of pixels with any alpha, so an overlay can be drawn
+// without touching the fully transparent rest of its canvas.
+bool ComputeImageBounds(Image* image, ImageBounds& bounds) {
+    Bitmap* bitmap = static_cast<Bitmap*>(image);
+    const int width = (int)bitmap->GetWidth();
+    const int height = (int)bitmap->GetHeight();
+    if (width <= 0 || height <= 0) return false;
+
+    Rect rect(0, 0, width, height);
+    BitmapData data = {};
+    if (bitmap->LockBits(&rect, ImageLockModeRead, PixelFormat32bppARGB, &data) != Ok) return false;
+
+    int left = width;
+    int top = height;
+    int right = -1;
+    int bottom = -1;
+    for (int y = 0; y < height; ++y) {
+        const ARGB* row = (const ARGB*)((const BYTE*)data.Scan0 + (size_t)y * data.Stride);
+        for (int x = 0; x < width; ++x) {
+            if ((row[x] >> 24) != 0) {
+                if (x < left) left = x;
+                if (x > right) right = x;
+                if (y < top) top = y;
+                if (y > bottom) bottom = y;
+            }
+        }
+    }
+    bitmap->UnlockBits(&data);
+
+    if (right < left || bottom < top) {
+        bounds = ImageBounds{};
+    } else {
+        bounds.left = left;
+        bounds.top = top;
+        bounds.right = right + 1;
+        bounds.bottom = bottom + 1;
+    }
+    return true;
+}
+
 bool CreateComposite() {
     g_imgWidth = (int)g_baseImage->GetWidth();
     g_imgHeight = (int)g_baseImage->GetHeight();
     if (g_imgWidth <= 0 || g_imgHeight <= 0) return false;
 
-    g_composite = new Bitmap(g_imgWidth, g_imgHeight, PixelFormat32bppARGB);
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = g_imgWidth;
+    info.bmiHeader.biHeight = -g_imgHeight;  // top-down, matches GDI+ row order
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+
+    g_canvasDC = CreateCompatibleDC(nullptr);
+    if (!g_canvasDC) return false;
+    g_canvasBitmap = CreateDIBSection(g_canvasDC, &info, DIB_RGB_COLORS, &g_canvasBits, nullptr, 0);
+    if (!g_canvasBitmap) return false;
+    SelectObject(g_canvasDC, g_canvasBitmap);
+
+    // Pre-render the base once; every frame starts by copying it.
+    g_baseDC = CreateCompatibleDC(nullptr);
+    if (!g_baseDC) return false;
+    g_baseBitmap = CreateDIBSection(g_baseDC, &info, DIB_RGB_COLORS, nullptr, nullptr, 0);
+    if (!g_baseBitmap) return false;
+    SelectObject(g_baseDC, g_baseBitmap);
+    {
+        Graphics graphics(g_baseDC);
+        graphics.SetCompositingMode(CompositingModeSourceOver);
+        graphics.SetInterpolationMode(InterpolationModeNearestNeighbor);
+        graphics.DrawImage(g_baseImage, RectF(0, 0, (float)g_imgWidth, (float)g_imgHeight));
+    }
+
+    for (int group = 0; group < kGroupCount; ++group) {
+        for (int state = 0; state < kGroupStateCount[group]; ++state) {
+            if (g_groupImage[group][state]) {
+                ComputeImageBounds(g_groupImage[group][state], g_imageBounds[group][state]);
+            }
+        }
+    }
 
     // Use the top-left pixel of the base image for the letterbox background.
     Color corner(0, 0, 0, 0);
     if (static_cast<Bitmap*>(g_baseImage)->GetPixel(0, 0, &corner) == Ok && corner.GetA() == 255) {
         g_background = RGB(corner.GetR(), corner.GetG(), corner.GetB());
     }
-    return g_composite != nullptr;
+    return true;
 }
 
+void ApplyStateSnapshot();
+
 void RebuildComposite() {
-    if (!g_composite) return;
-    Graphics graphics(g_composite);
+    if (!g_canvasDC || !g_baseDC) return;
+    ApplyStateSnapshot();
+    BitBlt(g_canvasDC, 0, 0, g_imgWidth, g_imgHeight, g_baseDC, 0, 0, SRCCOPY);
+
+    Graphics graphics(g_canvasDC);
     graphics.SetCompositingMode(CompositingModeSourceOver);
     graphics.SetInterpolationMode(InterpolationModeNearestNeighbor);
-    graphics.DrawImage(g_baseImage, RectF(0, 0, (float)g_imgWidth, (float)g_imgHeight));
     for (int group = 0; group < kGroupCount; ++group) {
         const int state = g_groupState[group];
         Image* image = g_groupImage[group][state];
-        if (image) {
-            graphics.DrawImage(image, RectF(0, 0, (float)g_imgWidth, (float)g_imgHeight));
-        }
+        if (!image) continue;
+        const ImageBounds& bounds = g_imageBounds[group][state];
+        const int width = bounds.right - bounds.left;
+        const int height = bounds.bottom - bounds.top;
+        if (width <= 0 || height <= 0) continue;
+        const RectF destination((REAL)bounds.left, (REAL)bounds.top, (REAL)width, (REAL)height);
+        graphics.DrawImage(image, destination, (REAL)bounds.left, (REAL)bounds.top,
+                           (REAL)width, (REAL)height, UnitPixel);
     }
 }
 
 void ReleaseImages() {
-    delete g_composite;
-    g_composite = nullptr;
+    if (g_canvasDC) {
+        DeleteDC(g_canvasDC);
+        g_canvasDC = nullptr;
+    }
+    if (g_canvasBitmap) {
+        DeleteObject(g_canvasBitmap);
+        g_canvasBitmap = nullptr;
+        g_canvasBits = nullptr;
+    }
+    if (g_baseDC) {
+        DeleteDC(g_baseDC);
+        g_baseDC = nullptr;
+    }
+    if (g_baseBitmap) {
+        DeleteObject(g_baseBitmap);
+        g_baseBitmap = nullptr;
+    }
     delete g_baseImage;
     g_baseImage = nullptr;
     for (int group = 0; group < kGroupCount; ++group) {
@@ -344,8 +468,7 @@ bool IsKeyDown(int vk) {
     return vk > 0 && vk < 256 && g_keyDown[vk];
 }
 
-bool SlotDown(int slot) {
-    const int vk = g_slotVk[slot];
+bool SlotDown(int vk) {
     switch (vk) {
         case VK_SHIFT: return IsKeyDown(VK_LSHIFT) || IsKeyDown(VK_RSHIFT);
         case VK_CONTROL: return IsKeyDown(VK_LCONTROL) || IsKeyDown(VK_RCONTROL);
@@ -359,22 +482,41 @@ int HandState(bool first, bool second) {
     return first && second ? 3 : first ? 1 : second ? 2 : 0;
 }
 
-void ComputeGroups(int out[kGroupCount]) {
-    out[0] = HandState(SlotDown(0), SlotDown(1));
-    out[1] = HandState(SlotDown(2), SlotDown(3));
-    out[2] = HandState(SlotDown(4), SlotDown(5));
-    out[3] = HandState(SlotDown(6), SlotDown(7));
-    out[4] = SlotDown(8) ? 1 : 0;
-    out[5] = SlotDown(9) ? 1 : 0;
+// Six group states packed into two bits each; called on the hook thread.
+unsigned ComputeStateBits() {
+    int vk[kSlotCount];
+    for (int slot = 0; slot < kSlotCount; ++slot) {
+        vk[slot] = g_slotVk[slot].load(std::memory_order_relaxed);
+    }
+    const int state[kGroupCount] = {
+        HandState(SlotDown(vk[0]), SlotDown(vk[1])),
+        HandState(SlotDown(vk[2]), SlotDown(vk[3])),
+        HandState(SlotDown(vk[4]), SlotDown(vk[5])),
+        HandState(SlotDown(vk[6]), SlotDown(vk[7])),
+        SlotDown(vk[8]) ? 1 : 0,
+        SlotDown(vk[9]) ? 1 : 0,
+    };
+    unsigned bits = 0;
+    for (int group = 0; group < kGroupCount; ++group) {
+        bits |= (unsigned)state[group] << (2 * group);
+    }
+    return bits;
 }
 
-// Returns true when the visible images have to change.
-bool RefreshGroupState() {
-    int state[kGroupCount];
-    ComputeGroups(state);
-    if (std::memcmp(state, g_groupState, sizeof(state)) == 0) return false;
-    std::memcpy(g_groupState, state, sizeof(state));
-    return true;
+// Publish only when the visible combination changes.
+void PublishStateBits() {
+    const unsigned bits = ComputeStateBits();
+    if (bits == g_hookBits) return;
+    g_hookBits = bits;
+    g_stateSnapshot.store(bits, std::memory_order_relaxed);
+    if (g_hwnd) PostMessageW(g_hwnd, kMsgStateChanged, 0, 0);
+}
+
+void ApplyStateSnapshot() {
+    const unsigned bits = g_stateSnapshot.load(std::memory_order_relaxed);
+    for (int group = 0; group < kGroupCount; ++group) {
+        g_groupState[group] = (int)((bits >> (2 * group)) & 3u);
+    }
 }
 
 LRESULT CALLBACK KeyboardProc(int code, WPARAM wparam, LPARAM lparam) {
@@ -385,13 +527,32 @@ LRESULT CALLBACK KeyboardProc(int code, WPARAM wparam, LPARAM lparam) {
         if ((down || up) && info->vkCode < 256) {
             if (g_keyDown[info->vkCode] != down) {
                 g_keyDown[info->vkCode] = down;
-                if (RefreshGroupState() && g_hwnd) {
-                    PostMessageW(g_hwnd, kMsgStateChanged, 0, 0);
-                }
+                PublishStateBits();
             }
         }
     }
     return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+// The low-level hook lives on its own thread so rendering can never delay it.
+DWORD WINAPI HookThreadProc(LPVOID) {
+    g_hookThreadId = GetCurrentThreadId();
+    g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardProc, GetModuleHandleW(nullptr), 0);
+    SetEvent(g_hookReady);
+    if (!g_hook) return 1;
+
+    MSG message = {};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (message.message == kMsgRecompute) {
+            PublishStateBits();
+            continue;
+        }
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    UnhookWindowsHookEx(g_hook);
+    g_hook = nullptr;
+    return 0;
 }
 
 // ---------- config.txt ----------
@@ -559,20 +720,26 @@ void LoadKeymapAtStartup() {
 
     if (result == ConfigLoad::Missing) {
         WriteDefaultConfig();
-        for (int slot = 0; slot < kSlotCount; ++slot) g_slotVk[slot] = VkFromName(kDefaultKeyNames[slot]);
+        for (int slot = 0; slot < kSlotCount; ++slot) {
+            g_slotVk[slot].store(VkFromName(kDefaultKeyNames[slot]), std::memory_order_relaxed);
+        }
         return;
     }
     if (result == ConfigLoad::Failed) {
         ShowMessage(Tr(L"无法读取 config.txt，已使用默认键位。",
                        L"config.txt could not be read; using the default keymap."),
                     MB_ICONWARNING);
-        for (int slot = 0; slot < kSlotCount; ++slot) g_slotVk[slot] = VkFromName(kDefaultKeyNames[slot]);
+        for (int slot = 0; slot < kSlotCount; ++slot) {
+            g_slotVk[slot].store(VkFromName(kDefaultKeyNames[slot]), std::memory_order_relaxed);
+        }
         return;
     }
 
     int parsed[kSlotCount];
     if (ParseKeymap(text, parsed, error)) {
-        std::memcpy(g_slotVk, parsed, sizeof(g_slotVk));
+        for (int slot = 0; slot < kSlotCount; ++slot) {
+            g_slotVk[slot].store(parsed[slot], std::memory_order_relaxed);
+        }
     } else {
         ShowMessage(error, MB_ICONERROR);
     }
@@ -585,7 +752,10 @@ void ReloadKeymap() {
 
     if (result == ConfigLoad::Missing) {
         WriteDefaultConfig();
-        for (int slot = 0; slot < kSlotCount; ++slot) g_slotVk[slot] = VkFromName(kDefaultKeyNames[slot]);
+        for (int slot = 0; slot < kSlotCount; ++slot) {
+            g_slotVk[slot].store(VkFromName(kDefaultKeyNames[slot]), std::memory_order_relaxed);
+        }
+        if (g_hookThreadId) PostThreadMessageW(g_hookThreadId, kMsgRecompute, 0, 0);
         ShowMessage(Tr(L"config.txt 找不到了，已重新生成一份默认配置。",
                        L"config.txt was missing, so a default one was written."),
                     MB_ICONINFORMATION);
@@ -598,11 +768,13 @@ void ReloadKeymap() {
             ShowMessage(error, MB_ICONERROR);
             return;
         }
-        std::memcpy(g_slotVk, parsed, sizeof(g_slotVk));
+        for (int slot = 0; slot < kSlotCount; ++slot) {
+            g_slotVk[slot].store(parsed[slot], std::memory_order_relaxed);
+        }
+        if (g_hookThreadId) PostThreadMessageW(g_hookThreadId, kMsgRecompute, 0, 0);
     }
 
-    RefreshGroupState();
-    RebuildComposite();
+    g_compositeDirty = true;
     if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
@@ -707,17 +879,27 @@ void PaintWindow(HWND hwnd) {
     GetClientRect(hwnd, &client);
     const int width = client.right - client.left;
     const int height = client.bottom - client.top;
-    if (width > 0 && height > 0) {
-        HDC memory = CreateCompatibleDC(dc);
-        HBITMAP bitmap = CreateCompatibleBitmap(dc, width, height);
-        HGDIOBJ previous = SelectObject(memory, bitmap);
+    if (width > 0 && height > 0 && g_canvasDC) {
+        if (g_compositeDirty) {
+            RebuildComposite();
+            g_compositeDirty = false;
+        }
+        if (width == g_imgWidth && height == g_imgHeight) {
+            // Native size: one blit, no per-frame allocations or scaling.
+            BitBlt(dc, 0, 0, width, height, g_canvasDC, 0, 0, SRCCOPY);
+        } else {
+            HDC memory = CreateCompatibleDC(dc);
+            HBITMAP bitmap = CreateCompatibleBitmap(dc, width, height);
+            HGDIOBJ previous = SelectObject(memory, bitmap);
 
-        HBRUSH brush = CreateSolidBrush(g_background);
-        RECT full = {0, 0, width, height};
-        FillRect(memory, &full, brush);
-        DeleteObject(brush);
+            HBRUSH brush = CreateSolidBrush(g_background);
+            RECT full = {0, 0, width, height};
+            FillRect(memory, &full, brush);
+            DeleteObject(brush);
 
-        if (g_composite) {
+            // Wrap the canvas DIB (top-down, no alpha) so GDI+ can scale it.
+            Bitmap source(g_imgWidth, g_imgHeight, g_imgWidth * 4, PixelFormat32bppRGB,
+                          (BYTE*)g_canvasBits);
             const double ratio = (double)g_imgWidth / g_imgHeight;
             double drawWidth = width;
             double drawHeight = height;
@@ -734,13 +916,13 @@ void PaintWindow(HWND hwnd) {
             graphics.SetCompositingMode(CompositingModeSourceOver);
             graphics.SetInterpolationMode(InterpolationModeHighQualityBicubic);
             graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
-            graphics.DrawImage(g_composite, destination);
-        }
+            graphics.DrawImage(&source, destination);
 
-        BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
-        SelectObject(memory, previous);
-        DeleteObject(bitmap);
-        DeleteDC(memory);
+            BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
+            SelectObject(memory, previous);
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+        }
     }
 
     EndPaint(hwnd, &paint);
@@ -832,10 +1014,17 @@ void OnMenuCommand(int command) {
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
-        case kMsgStateChanged:
-            RebuildComposite();
+        case kMsgStateChanged: {
+            // Only mark the canvas dirty: WM_PAINT follows once the whole burst
+            // of key messages has been handled, so a 7-key chord is composited
+            // once instead of once per key.
+            MSG pending = {};
+            while (PeekMessageW(&pending, hwnd, kMsgStateChanged, kMsgStateChanged, PM_REMOVE)) {
+            }
+            g_compositeDirty = true;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+        }
 
         case WM_PAINT:
             PaintWindow(hwnd);
@@ -902,9 +1091,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
 }
 
 void Cleanup() {
+    if (g_hookThread) {
+        PostThreadMessageW(g_hookThreadId, WM_QUIT, 0, 0);
+        WaitForSingleObject(g_hookThread, 2000);
+        CloseHandle(g_hookThread);
+        g_hookThread = nullptr;
+        g_hookThreadId = 0;
+    }
     if (g_hook) {
         UnhookWindowsHookEx(g_hook);
         g_hook = nullptr;
+    }
+    if (g_hookReady) {
+        CloseHandle(g_hookReady);
+        g_hookReady = nullptr;
     }
     ReleaseImages();
 }
@@ -953,9 +1153,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
 
     for (int slot = 0; slot < kSlotCount; ++slot) {
-        g_slotVk[slot] = VkFromName(kDefaultKeyNames[slot]);
+        g_slotVk[slot].store(VkFromName(kDefaultKeyNames[slot]), std::memory_order_relaxed);
     }
-    ComputeGroups(g_groupState);
 
     if (!CreateMainWindow()) {
         MessageBoxW(nullptr, L"Could not create the window.", kAppTitle, MB_ICONERROR);
@@ -966,11 +1165,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     UpdateBorders();
 
     LoadKeymapAtStartup();
-    RefreshGroupState();
-    RebuildComposite();
+    g_compositeDirty = true;
 
-    g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardProc, GetModuleHandleW(nullptr), 0);
-    if (!g_hook) {
+    g_hookReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_hookThread = CreateThread(nullptr, 0, HookThreadProc, nullptr, 0, nullptr);
+    if (!g_hookThread || !g_hookReady || WaitForSingleObject(g_hookReady, 3000) != WAIT_OBJECT_0 ||
+        !g_hook) {
         std::wstring message = Tr(L"键盘监听安装失败（错误码 ",
                                   L"Could not install the keyboard hook (error ");
         message += std::to_wstring(GetLastError());
