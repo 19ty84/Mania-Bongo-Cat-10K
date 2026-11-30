@@ -84,7 +84,11 @@ g++ -std=c++17 -O2 -Wall -Wextra -municode -mwindows src\main.cpp ^
 
 `assets/` 目录下的图片与 `Mania-Bongo-Cat-10K.psd` 适用 [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)
 
-## 致谢
+## 引用与致谢
+
+Bongo Cat 的形象最初来源于 [@StrayRogue](https://x.com/StrayRogue)
+在 Twitter 上发的[一条帖子](https://x.com/StrayRogue/status/992994454058381312)，以及
+[@DitzyFlama](https://x.com/DitzyFlama) 对它进行的[二创](https://x.com/DitzyFlama/status/993487015499853824)。
 
 参考了 [Mania-Cat](https://github.com/malad1211/Mania-Cat) 的形态，
 但该仓库没有开源协议，所以本项目没有使用它的任何代码或素材。代码从零编写。
