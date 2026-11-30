@@ -31,6 +31,9 @@ namespace {
 const wchar_t* const kAppTitle = L"Mania Bongo Cat 10K";
 const wchar_t* const kWindowClass = L"ManiaBongoCat10KWindow";
 
+// Icon resource id, see src/app.rc (generated from assets/icon.png).
+const int kIconResourceId = 101;
+
 const int kSlotCount = 10;
 const int kGroupCount = 6;
 const int kDefaultClientWidth = 640;
@@ -654,12 +657,19 @@ void UpdateBorders() {
     g_borderY = (windowRect.bottom - windowRect.top) - (clientRect.bottom - clientRect.top);
 }
 
+HICON LoadAppIcon(int size) {
+    return (HICON)LoadImageW(g_instance, MAKEINTRESOURCEW(kIconResourceId), IMAGE_ICON,
+                             size, size, 0);
+}
+
 bool CreateMainWindow() {
     WNDCLASSEXW windowClass = {};
     windowClass.cbSize = sizeof(windowClass);
     windowClass.style = CS_HREDRAW | CS_VREDRAW;
     windowClass.lpfnWndProc = WndProc;
     windowClass.hInstance = g_instance;
+    windowClass.hIcon = LoadAppIcon(GetSystemMetrics(SM_CXICON));
+    windowClass.hIconSm = LoadAppIcon(GetSystemMetrics(SM_CXSMICON));
     windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     windowClass.hbrBackground = CreateSolidBrush(g_background);
     windowClass.lpszClassName = kWindowClass;
