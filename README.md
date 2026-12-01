@@ -1,6 +1,6 @@
 # Mania-Bongo-Cat-10K
 
-极简的 10Key Bongo Cat 桌面宠物，一个带边框、可缩放、默认置顶的小窗口，
+极简的 10Key Bongo Cat 桌面宠物，一个带边框、可缩放、可置顶的小窗口，
 用户按键盘时窗口里的小猫同步做动作。双击即用，不需要安装、不需要管理员权限。
 
 ![screenshot](docs/screenshot.png)
